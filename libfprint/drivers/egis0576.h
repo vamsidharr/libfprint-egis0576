@@ -33,28 +33,37 @@
 #define EGIS0576_IMG_HEIGHT 57
 #define EGIS0576_IMG_SIZE ((EGIS0576_IMG_WIDTH) *(EGIS0576_IMG_HEIGHT))
 
-/* Upscaled sensor image */
-#define EGIS0576_IMG_UPSCALE 2
-#define EGIS0576_IMG_WIDTH_UPSCALE ((EGIS0576_IMG_WIDTH) *(EGIS0576_IMG_UPSCALE))
-#define EGIS0576_IMG_HEIGHT_UPSCALE ((EGIS0576_IMG_HEIGHT) *(EGIS0576_IMG_UPSCALE))
-#define EGIS0576_IMG_SIZE_UPSCALE ((EGIS0576_IMG_WIDTH_UPSCALE) *(EGIS0576_IMG_HEIGHT_UPSCALE))
-
-/* Canvas image */
-#define EGIS0576_CANVAS_WIDTH 256
-#define EGIS0576_CANVAS_HEIGHT 256
-#define EGIS0576_CANVAS_SIZE ((EGIS0576_CANVAS_WIDTH) *(EGIS0576_CANVAS_HEIGHT))
+/* Raw frame variance below which the sensor is assumed to be untouched */
+#define EGIS0576_BG_VARIANCE (2.5 * 2.5)
 
 /*
- * These values were acquired by testing with finger present and without finger
- * present.
+ * Capture gating, measured on raw frames: with no finger, sd(img - bg) is ~0.6
+ * and mean-removed frame-to-frame change is ~0.36. A pressed finger gives
+ * sd ~4-4.5; a finger still moving gives change ~3-5.
  */
-#define EGIS0576_CONTRAST 4
-#define EGIS0576_RIDGE 150
-#define EGIS0576_CLAMP0 120
-#define EGIS0576_CLAMP255 190
-#define EGIS0576_VARIANCE (3.2 * 3.2)
-#define EGIS0576_DARK_PORTION 0.05
-#define EGIS0576_BG_VARIANCE (2.5 * 2.5)
+#define EGIS0576_FINGER_SD 2.0
+#define EGIS0576_BLOCK_VAR (2.0 * 2.0)
+#define EGIS0576_MIN_COVERAGE 0.9
+#define EGIS0576_MAX_MOTION 0.7
+#define EGIS0576_SETTLED_FRAMES 2
+#define EGIS0576_MAX_WAIT_FRAMES 20
+
+/*
+ * Matching (see egis0576.c). Templates are normalized patches stored as int8
+ * (value * TPL_SCALE). Scores are normalized cross-correlation in [-1, 1],
+ * maximized over rotations of +-MAX_ROT degrees and all translations with at
+ * least MIN_OVERLAP of the probe overlapping the template.
+ * Measured: same finger 0.77-0.98, flipped/other ridge patterns <= 0.46,
+ * no finger ~0.22.
+ */
+#define EGIS0576_ENROLL_STAGES 40
+#define EGIS0576_TPL_SCALE 32
+#define EGIS0576_FFT_SIZE 128
+#define EGIS0576_MAX_ROT 15
+#define EGIS0576_ROT_STEP 5
+#define EGIS0576_NUM_ROT (2 * EGIS0576_MAX_ROT / EGIS0576_ROT_STEP + 1)
+#define EGIS0576_MIN_OVERLAP 0.5
+#define EGIS0576_MATCH_THRESHOLD 0.65
 
 /*
  *

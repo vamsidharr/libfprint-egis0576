@@ -17,10 +17,20 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+/*
+ * The sensor is only 70x57 pixels, which yields ~12 minutiae per image: far too
+ * few for NBIS/bozorth3 to tell fingers apart reliably. This driver therefore
+ * does not use the image-device/NBIS path. It stores the processed sensor
+ * patches from enrollment inside the print and matches by masked normalized
+ * cross-correlation over translations and small rotations, as is common for
+ * small area sensors.
+ */
+
 #define FP_COMPONENT "egis0576"
 
 #include "egis0576.h"
 
+#include <math.h>
 #include "drivers_api.h"
 
 /* Sequence types */
@@ -41,10 +51,13 @@ enum sm_states {
   NUM_STATES
 };
 
+#define TPL_SIZE EGIS0576_IMG_SIZE
+#define PRINT_VERSION 1
+
 /* Struct */
 struct _FpDeviceEgis0576
 {
-  FpImageDevice parent;
+  FpDevice      parent;
 
   gboolean      running;
   gboolean      stop;
@@ -52,188 +65,620 @@ struct _FpDeviceEgis0576
   gboolean      has_background;
   guchar        background[EGIS0576_IMG_SIZE];
 
+  guchar        prev[EGIS0576_IMG_SIZE];
+  gboolean      have_prev;
+  gboolean      need_lift;
+  int           present_frames;
+  int           settled_frames;
+
+  /* Action state */
+  int           enroll_stage;
+  GByteArray   *enroll_tpls;    /* enroll_stage * TPL_SIZE int8 values */
+  GError       *action_error;
+
   seq_types     seq_type;
   int           seq_pkt_index;
   Egis0576Pkt   last_sent_pkt;
 };
-G_DECLARE_FINAL_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FPI, DEVICE_EGIS0576, FpImageDevice);
-G_DEFINE_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FP_TYPE_IMAGE_DEVICE);
+
+G_DECLARE_FINAL_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FPI, DEVICE_EGIS0576, FpDevice);
+G_DEFINE_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FP_TYPE_DEVICE);
+
+#define W EGIS0576_IMG_WIDTH
+#define H EGIS0576_IMG_HEIGHT
 
 /*
  * ========================
- * Processing
+ * Capture gating
  * ========================
  */
-#define MIN(a, b) (((a) < (b)) ? (a) : (b))
 
-static void
-normalize_img (guchar *bg, guchar *img, double *dark_portion)
+/* Standard deviation of (img - bg) */
+static double
+diff_sd (const guchar *bg, const guchar *img)
 {
-  // Find diffs, min and max
-  int diff[EGIS0576_IMG_SIZE];
-  int min = 255;
-  int max = 0;
+  double s = 0, s2 = 0;
 
   for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
     {
-      diff[i] = (int) bg[i] - (int) img[i];
-      if (diff[i] < min)
-        min = diff[i];
-      if (diff[i] > max)
-        max = diff[i];
+      double d = (double) img[i] - bg[i];
+      s += d;
+      s2 += d * d;
     }
-
-  max -= EGIS0576_CONTRAST;
-  min += EGIS0576_CONTRAST;
-  int range = max - min;
-  if (range == 0)
-    range = 1;  // Prevent division by zero
-
-  // Adjust contrast / normalize
-  int count_ridges = 0;
-  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
-    {
-      int normalized = ((diff[i] - min) * 255) / range;
-
-      if (normalized < EGIS0576_RIDGE)
-        {
-          if (normalized < EGIS0576_CLAMP0)
-            normalized = 0;
-          count_ridges++;
-        }
-      else if (normalized > EGIS0576_CLAMP255)
-        {
-          normalized = 255;
-        }
-
-      img[i] = (unsigned char) normalized;
-    }
-
-  *dark_portion = (double) count_ridges / EGIS0576_IMG_SIZE;
+  s /= EGIS0576_IMG_SIZE;
+  return sqrt (MAX (0.0, s2 / EGIS0576_IMG_SIZE - s * s));
 }
 
-/* Uses nearest neighbor interpolation */
-static void
-upscale_img (guchar *src_img, guchar *dst_img)
+/* Fraction of 10x10 blocks of (img - bg) that contain ridge signal */
+static double
+coverage (const guchar *bg, const guchar *img)
 {
-  const int scale = EGIS0576_IMG_UPSCALE;
-  const int src_w = EGIS0576_IMG_WIDTH;
-  const int src_h = EGIS0576_IMG_HEIGHT;
-  const int dst_w = EGIS0576_IMG_WIDTH_UPSCALE;
-  const int dst_h = EGIS0576_IMG_HEIGHT_UPSCALE;
+  int blocks = 0, covered = 0;
 
-  for (int y = 0; y < dst_h; y++)
+  for (int by = 0; by + 10 <= H; by += 10)
+    for (int bx = 0; bx + 10 <= W; bx += 10)
+      {
+        double s = 0, s2 = 0;
+        for (int y = 0; y < 10; y++)
+          for (int x = 0; x < 10; x++)
+            {
+              int i = (by + y) * W + bx + x;
+              double d = (double) img[i] - bg[i];
+              s += d;
+              s2 += d * d;
+            }
+        s /= 100;
+        blocks++;
+        if (s2 / 100 - s * s > EGIS0576_BLOCK_VAR)
+          covered++;
+      }
+  return (double) covered / blocks;
+}
+
+/* Mean absolute change between two frames, with each frame's mean removed */
+static double
+motion (const guchar *a, const guchar *b)
+{
+  double ma = 0, mb = 0, m = 0;
+
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
     {
-      int src_y = y / scale;
-      if (src_y >= src_h)
-        src_y = src_h - 1;
+      ma += a[i];
+      mb += b[i];
+    }
+  ma /= EGIS0576_IMG_SIZE;
+  mb /= EGIS0576_IMG_SIZE;
+  for (int i = 0; i < EGIS0576_IMG_SIZE; i++)
+    m += fabs ((a[i] - ma) - (b[i] - mb));
+  return m / EGIS0576_IMG_SIZE;
+}
 
-      for (int x = 0; x < dst_w; x++)
-        {
-          int src_x = x / scale;
+/*
+ * ========================
+ * Template extraction
+ * ========================
+ */
 
-          if (src_x >= src_w)
-            src_x = src_w - 1;
+/*
+ * Average two settled frames, subtract the background, remove the local mean
+ * (9x9 box), smooth lightly (gaussian, sigma 0.7) and normalize to zero mean,
+ * unit variance. Stored as int8 with a scale of EGIS0576_TPL_SCALE.
+ */
+static void
+make_template (const guchar *bg, const guchar *a, const guchar *b, gint8 *tpl)
+{
+  float diff[TPL_SIZE], hp[TPL_SIZE], tmp[TPL_SIZE], sm[TPL_SIZE];
+  const float k[5] = { 0.0169f, 0.3604f, 1.0f, 0.3604f, 0.0169f };
+  const int r = 4;
 
-          dst_img[y * dst_w + x] = src_img[src_y * src_w + src_x];
-        }
+  for (int i = 0; i < TPL_SIZE; i++)
+    diff[i] = ((float) a[i] + b[i]) / 2.0f - bg[i];
+
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      {
+        float s = 0;
+        for (int dy = -r; dy <= r; dy++)
+          for (int dx = -r; dx <= r; dx++)
+            {
+              int yy = CLAMP (y + dy, 0, H - 1), xx = CLAMP (x + dx, 0, W - 1);
+              s += diff[yy * W + xx];
+            }
+        hp[y * W + x] = diff[y * W + x] - s / ((2 * r + 1) * (2 * r + 1));
+      }
+
+  /* separable gaussian, edges clamped */
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      {
+        float s = 0, ws = 0;
+        for (int d = -2; d <= 2; d++)
+          {
+            s += k[d + 2] * hp[y * W + CLAMP (x + d, 0, W - 1)];
+            ws += k[d + 2];
+          }
+        tmp[y * W + x] = s / ws;
+      }
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      {
+        float s = 0, ws = 0;
+        for (int d = -2; d <= 2; d++)
+          {
+            s += k[d + 2] * tmp[CLAMP (y + d, 0, H - 1) * W + x];
+            ws += k[d + 2];
+          }
+        sm[y * W + x] = s / ws;
+      }
+
+  double mean = 0, var = 0;
+  for (int i = 0; i < TPL_SIZE; i++)
+    mean += sm[i];
+  mean /= TPL_SIZE;
+  for (int i = 0; i < TPL_SIZE; i++)
+    var += (sm[i] - mean) * (sm[i] - mean);
+  double sd = sqrt (var / TPL_SIZE) + 1e-6;
+
+  for (int i = 0; i < TPL_SIZE; i++)
+    {
+      double v = (sm[i] - mean) / sd * EGIS0576_TPL_SCALE;
+      tpl[i] = (gint8) CLAMP (lround (v), -127, 127);
     }
 }
 
 /*
- * As it is already known, libfprint has trouble processing very small images.
- * Therefore the 'trick' is to create a canvas that is big enough to be liked by libfprint,
- * fill it with 255 (white background) and put an upscaled version of the sensor image into the
- * center of that canvas.
+ * ========================
+ * Matching
+ * ========================
  */
-static void
-upscale_and_pad_img (guchar *img, guchar *canvas)
+
+#define N EGIS0576_FFT_SIZE
+#define NN (N * N)
+
+typedef struct
 {
-  const int img_width = EGIS0576_IMG_WIDTH_UPSCALE;
-  const int img_height = EGIS0576_IMG_HEIGHT_UPSCALE;
+  float re[NN];
+  float im[NN];
+} Spectrum;
 
-  // Upscale sensor image
-  guchar upscaled_img[EGIS0576_IMG_SIZE_UPSCALE];
-
-  upscale_img (img, upscaled_img);
-
-  // Prepare canvas
-  memset (canvas, 255, EGIS0576_CANVAS_SIZE);
-  int offset_x = (EGIS0576_CANVAS_WIDTH - img_width) / 2;
-  int offset_y = (EGIS0576_CANVAS_HEIGHT - img_height) / 2;
-
-  for (int y = 0; y < img_height; y++)
+static void
+fft1d (float *re, float *im, int stride, gboolean inverse)
+{
+  /* bit reversal */
+  for (int i = 1, j = 0; i < N; i++)
     {
-      for (int x = 0; x < img_width; x++)
+      int bit = N >> 1;
+      for (; j & bit; bit >>= 1)
+        j ^= bit;
+      j ^= bit;
+      if (i < j)
         {
-          int dest_y = y + offset_y;
-          int dest_x = x + offset_x;
-
-          canvas[dest_y * EGIS0576_CANVAS_WIDTH + dest_x] = upscaled_img[y * img_width + x];
+          float t = re[i * stride];
+          re[i * stride] = re[j * stride];
+          re[j * stride] = t;
+          t = im[i * stride];
+          im[i * stride] = im[j * stride];
+          im[j * stride] = t;
         }
+    }
+
+  for (int len = 2; len <= N; len <<= 1)
+    {
+      double ang = 2 * G_PI / len * (inverse ? 1 : -1);
+      float wr = cos (ang), wi = sin (ang);
+      for (int i = 0; i < N; i += len)
+        {
+          float cr = 1, ci = 0;
+          for (int j = 0; j < len / 2; j++)
+            {
+              int u = (i + j) * stride, v = (i + j + len / 2) * stride;
+              float xr = re[v] * cr - im[v] * ci;
+              float xi = re[v] * ci + im[v] * cr;
+              re[v] = re[u] - xr;
+              im[v] = im[u] - xi;
+              re[u] += xr;
+              im[u] += xi;
+              float ncr = cr * wr - ci * wi;
+              ci = cr * wi + ci * wr;
+              cr = ncr;
+            }
+        }
+    }
+}
+
+static void
+fft2d (Spectrum *s, gboolean inverse)
+{
+  for (int y = 0; y < N; y++)
+    fft1d (&s->re[y * N], &s->im[y * N], 1, inverse);
+  for (int x = 0; x < N; x++)
+    fft1d (&s->re[x], &s->im[x], N, inverse);
+  if (inverse)
+    for (int i = 0; i < NN; i++)
+      {
+        s->re[i] /= NN;
+        s->im[i] /= NN;
+      }
+}
+
+/* Load a W x H real image into the top-left of a zero padded spectrum and transform */
+static void
+spectrum_of (Spectrum *s, const float *img)
+{
+  memset (s, 0, sizeof (*s));
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      s->re[y * N + x] = img[y * W + x];
+  fft2d (s, FALSE);
+}
+
+/* out = IFFT (A * conj (B) + i * C * conj (D)); gives two real correlations at once */
+static void
+correlate2 (Spectrum *out, const Spectrum *A, const Spectrum *B,
+            const Spectrum *C, const Spectrum *D)
+{
+  for (int i = 0; i < NN; i++)
+    {
+      float r1 = A->re[i] * B->re[i] + A->im[i] * B->im[i];
+      float i1 = A->im[i] * B->re[i] - A->re[i] * B->im[i];
+      float r2 = 0, i2 = 0;
+      if (C)
+        {
+          r2 = C->re[i] * D->re[i] + C->im[i] * D->im[i];
+          i2 = C->im[i] * D->re[i] - C->re[i] * D->im[i];
+        }
+      out->re[i] = r1 - i2;
+      out->im[i] = i1 + r2;
+    }
+  fft2d (out, TRUE);
+}
+
+/* Probe data for one rotation */
+typedef struct
+{
+  Spectrum fp;        /* F(p * m) */
+  Spectrum fm;        /* F(m) */
+  float    ov[NN];    /* overlap count per shift */
+  float    sp[NN];    /* sum of p over overlap */
+  float    sp2[NN];   /* sum of p^2 over overlap */
+  float    min_ov;
+} ProbeRot;
+
+typedef struct
+{
+  ProbeRot rot[EGIS0576_NUM_ROT];
+  Spectrum ft, ft2, tmp, tmp2;
+} Matcher;
+
+static void
+tpl_to_float (const gint8 *tpl, float *out)
+{
+  for (int i = 0; i < TPL_SIZE; i++)
+    out[i] = tpl[i] / (float) EGIS0576_TPL_SCALE;
+}
+
+static Matcher *
+matcher_new (const gint8 *probe_tpl)
+{
+  Matcher *m = g_new0 (Matcher, 1);
+  float p[TPL_SIZE], pr[TPL_SIZE], mr[TPL_SIZE], ones[TPL_SIZE], pr2[TPL_SIZE];
+  Spectrum *fmt = g_new0 (Spectrum, 1);
+  Spectrum *fp2 = g_new0 (Spectrum, 1);
+
+  tpl_to_float (probe_tpl, p);
+  for (int i = 0; i < TPL_SIZE; i++)
+    ones[i] = 1;
+  spectrum_of (fmt, ones);
+
+  for (int r = 0; r < EGIS0576_NUM_ROT; r++)
+    {
+      ProbeRot *pr_ = &m->rot[r];
+      double ang = (-EGIS0576_MAX_ROT + r * EGIS0576_ROT_STEP) * G_PI / 180.0;
+      double ca = cos (ang), sa = sin (ang);
+      double cx = (W - 1) / 2.0, cy = (H - 1) / 2.0;
+      double area = 0;
+
+      /* rotate the probe about its centre (bilinear); mask keeps a 1px margin */
+      for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+          {
+            double sx = ca * (x - cx) + sa * (y - cy) + cx;
+            double sy = -sa * (x - cx) + ca * (y - cy) + cy;
+            int i = y * W + x;
+            if (sx < 1 || sy < 1 || sx > W - 2 || sy > H - 2)
+              {
+                pr[i] = mr[i] = 0;
+                continue;
+              }
+            int x0 = (int) sx, y0 = (int) sy;
+            double tx = sx - x0, ty = sy - y0;
+            pr[i] = (p[y0 * W + x0] * (1 - tx) + p[y0 * W + x0 + 1] * tx) * (1 - ty) +
+                    (p[(y0 + 1) * W + x0] * (1 - tx) + p[(y0 + 1) * W + x0 + 1] * tx) * ty;
+            mr[i] = 1;
+            area += 1;
+          }
+      for (int i = 0; i < TPL_SIZE; i++)
+        pr2[i] = pr[i] * pr[i];
+
+      spectrum_of (&pr_->fp, pr);
+      spectrum_of (&pr_->fm, mr);
+      spectrum_of (fp2, pr2);
+
+      /* ov = corr (mt, m), sp = corr (mt, p) */
+      correlate2 (&m->tmp, fmt, &pr_->fm, fmt, &pr_->fp);
+      memcpy (pr_->ov, m->tmp.re, sizeof (pr_->ov));
+      memcpy (pr_->sp, m->tmp.im, sizeof (pr_->sp));
+      correlate2 (&m->tmp, fmt, fp2, NULL, NULL);
+      memcpy (pr_->sp2, m->tmp.re, sizeof (pr_->sp2));
+      pr_->min_ov = EGIS0576_MIN_OVERLAP * area;
+    }
+
+  g_free (fmt);
+  g_free (fp2);
+  return m;
+}
+
+/* Best NCC of the probe against one template over all rotations and shifts */
+static double
+matcher_score (Matcher *m, const gint8 *tpl)
+{
+  float t[TPL_SIZE], t2[TPL_SIZE];
+  double best = -1;
+
+  tpl_to_float (tpl, t);
+  for (int i = 0; i < TPL_SIZE; i++)
+    t2[i] = t[i] * t[i];
+  spectrum_of (&m->ft, t);
+  spectrum_of (&m->ft2, t2);
+
+  for (int r = 0; r < EGIS0576_NUM_ROT; r++)
+    {
+      ProbeRot *pr = &m->rot[r];
+
+      /* num = corr (t, p), st = corr (t, m); st2 = corr (t^2, m) */
+      correlate2 (&m->tmp, &m->ft, &pr->fp, &m->ft, &pr->fm);
+      correlate2 (&m->tmp2, &m->ft2, &pr->fm, NULL, NULL);
+
+      for (int i = 0; i < NN; i++)
+        {
+          float ov = pr->ov[i];
+          if (ov < pr->min_ov)
+            continue;
+          float num = m->tmp.re[i], st = m->tmp.im[i], st2 = m->tmp2.re[i];
+          float vt = st2 - st * st / ov;
+          float vp = pr->sp2[i] - pr->sp[i] * pr->sp[i] / ov;
+          if (vt <= 1e-3f || vp <= 1e-3f)
+            continue;
+          double c = (num - st * pr->sp[i] / ov) / sqrt ((double) vt * vp);
+          if (c > best)
+            best = c;
+        }
+    }
+  return best;
+}
+
+#undef N
+#undef NN
+
+/* Returns the template block stored in a print, or NULL */
+static const gint8 *
+print_templates (FpPrint *print, gsize *count, GVariant **holder)
+{
+  g_autoptr(GVariant) data = NULL;
+  g_autoptr(GVariant) arr = NULL;
+  guint32 version, n;
+  gsize len;
+  const gint8 *tpls;
+
+  g_object_get (print, "fpi-data", &data, NULL);
+  if (!data || !g_variant_check_format_string (data, "(uu@ay)", FALSE))
+    return NULL;
+  g_variant_get (data, "(uu@ay)", &version, &n, &arr);
+  tpls = g_variant_get_fixed_array (arr, &len, 1);
+  if (version != PRINT_VERSION || len != (gsize) n * TPL_SIZE)
+    return NULL;
+  *count = n;
+  *holder = g_steal_pointer (&arr);
+  return tpls;
+}
+
+/* Best score of the probe against all templates of a print (early exit on match) */
+static double
+match_print (Matcher *m, FpPrint *print)
+{
+  g_autoptr(GVariant) holder = NULL;
+  gsize n = 0;
+  const gint8 *tpls = print_templates (print, &n, &holder);
+  double best = -1;
+
+  if (!tpls)
+    {
+      fp_warn ("Print has no usable egis0576 template data");
+      return -1;
+    }
+  for (gsize j = 0; j < n; j++)
+    {
+      double s = matcher_score (m, tpls + j * TPL_SIZE);
+      best = MAX (best, s);
+      if (best >= EGIS0576_MATCH_THRESHOLD)
+        break;
+    }
+  return best;
+}
+
+#undef W
+#undef H
+
+/*
+ * ========================
+ * Action handling
+ * ========================
+ */
+
+static void
+finish_capture_loop (FpDeviceEgis0576 *self)
+{
+  self->stop = TRUE;
+}
+
+static void
+handle_capture (FpDevice *dev, const gint8 *tpl)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+
+  switch (fpi_device_get_current_action (dev))
+    {
+    case FPI_DEVICE_ACTION_ENROLL:
+      g_byte_array_append (self->enroll_tpls, (const guint8 *) tpl, TPL_SIZE);
+      self->enroll_stage++;
+      fp_dbg ("Enroll stage %d/%d", self->enroll_stage, EGIS0576_ENROLL_STAGES);
+      fpi_device_enroll_progress (dev, self->enroll_stage, NULL, NULL);
+      if (self->enroll_stage >= EGIS0576_ENROLL_STAGES)
+        finish_capture_loop (self);
+      break;
+
+    case FPI_DEVICE_ACTION_VERIFY:
+      {
+        FpPrint *print = NULL;
+        g_autofree Matcher *m = matcher_new (tpl);
+        gint64 t0 = g_get_monotonic_time ();
+
+        fpi_device_get_verify_data (dev, &print);
+        double s = match_print (m, print);
+        fp_info ("Verify score %.3f (threshold %.2f), %.0f ms", s, EGIS0576_MATCH_THRESHOLD,
+                 (g_get_monotonic_time () - t0) / 1000.0);
+        fpi_device_verify_report (dev, s >= EGIS0576_MATCH_THRESHOLD ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
+                                  NULL, NULL);
+        finish_capture_loop (self);
+        break;
+      }
+
+    case FPI_DEVICE_ACTION_IDENTIFY:
+      {
+        GPtrArray *prints = NULL;
+        FpPrint *match = NULL;
+        double best = -1;
+        g_autofree Matcher *m = matcher_new (tpl);
+
+        fpi_device_get_identify_data (dev, &prints);
+        for (guint i = 0; i < prints->len; i++)
+          {
+            FpPrint *p = g_ptr_array_index (prints, i);
+            double s = match_print (m, p);
+            fp_info ("Identify score vs print %u: %.3f", i, s);
+            if (s >= EGIS0576_MATCH_THRESHOLD && s > best)
+              {
+                best = s;
+                match = p;
+              }
+          }
+        fpi_device_identify_report (dev, match, NULL, NULL);
+        finish_capture_loop (self);
+        break;
+      }
+
+    default:
+      finish_capture_loop (self);
+      break;
     }
 }
 
 static void
 process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
 {
-  FpImageDevice *img_self = FP_IMAGE_DEVICE (dev);
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
 
   guchar *img = transfer->buffer;
 
   gint variance = fpi_std_sq_dev (img, EGIS0576_IMG_SIZE);
 
+  /* Debug aid: EGIS0576_DUMP_DIR=<dir> writes every raw frame to <dir>. */
+  {
+    static int dump_n = 0;
+    const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
+    if (dump_dir)
+      {
+        g_autofree char *p = g_strdup_printf ("%s/f%04d_%s.raw", dump_dir, dump_n++,
+                                              self->has_background ? "img" : "bg");
+        g_file_set_contents (p, (const char *) img, EGIS0576_IMG_SIZE, NULL);
+      }
+  }
+
+  self->seq_type = SEQ_REPEAT;
+
   if (!self->has_background)
     {
-      /* Background has been gathered, user can put finger on sensor. */
+      /* Need an image without a finger as reference first. */
       if (variance < EGIS0576_BG_VARIANCE)
         {
           memcpy (self->background, img, EGIS0576_IMG_SIZE);
           self->has_background = TRUE;
-
-          fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NEEDED);
-
-          self->seq_type = SEQ_REPEAT;
-          fpi_ssm_next_state_delayed (transfer->ssm, 50);
-          return;
+          self->have_prev = FALSE;
+          self->present_frames = 0;
+          self->settled_frames = 0;
+          fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_NEEDED,
+                                                   FP_FINGER_STATUS_PRESENT);
         }
-
-      /* User should remove finger so the driver can grab a clear image. */
-      fpi_image_device_retry_scan (img_self, FP_DEVICE_RETRY_REMOVE_FINGER);
-
-      self->seq_type = SEQ_REPEAT;
-      fpi_ssm_next_state_delayed (transfer->ssm, 500);
-      return;
-    }
-
-  gboolean finger_present = FALSE;
-  double dark_portion = -1;
-  if (variance > EGIS0576_VARIANCE)
-    {
-      normalize_img (self->background, img, &dark_portion);
-      finger_present = dark_portion > EGIS0576_DARK_PORTION;
-    }
-
-  fp_dbg ("Finger status (present, variance, dark port) : "
-          "%d , %d, %.2f",
-          finger_present, variance, dark_portion);
-
-  if (!finger_present)
-    {
-      self->seq_type = SEQ_REPEAT;
-      fpi_image_device_report_finger_status (img_self, FALSE);
+      else
+        {
+          fp_dbg ("Waiting for finger to be removed to capture background");
+        }
       fpi_ssm_next_state_delayed (transfer->ssm, 50);
       return;
     }
 
-  FpImage *fp_img = fp_image_new (EGIS0576_CANVAS_WIDTH, EGIS0576_CANVAS_HEIGHT);
-  /* Sensor returns full image */
-  upscale_and_pad_img (img, fp_img->data);
+  double sd = diff_sd (self->background, img);
+  double cov = sd > EGIS0576_FINGER_SD ? coverage (self->background, img) : 0;
+  double mot = self->have_prev ? motion (self->prev, img) : 99;
+  gboolean finger_on = sd > EGIS0576_FINGER_SD;
+  gboolean finger_present = finger_on && cov >= EGIS0576_MIN_COVERAGE;
 
-  fpi_image_device_report_finger_status (img_self, TRUE);
-  fpi_image_device_image_captured (img_self, fp_img);
+  if (self->need_lift)
+    {
+      if (!finger_on)
+        self->need_lift = FALSE;
+      finger_present = FALSE;
+    }
 
+  if (finger_present)
+    {
+      self->present_frames++;
+      if (mot < EGIS0576_MAX_MOTION)
+        self->settled_frames++;
+      else
+        self->settled_frames = 0;
+    }
+  else
+    {
+      self->present_frames = 0;
+      self->settled_frames = 0;
+    }
+
+  gboolean capture = finger_present &&
+                     (self->settled_frames >= EGIS0576_SETTLED_FRAMES ||
+                      self->present_frames >= EGIS0576_MAX_WAIT_FRAMES);
+
+  fp_dbg ("Finger: sd %.2f coverage %.2f motion %.2f present %d settled %d lift %d capture %d",
+          sd, cov, mot, self->present_frames, self->settled_frames, self->need_lift, capture);
+
+  if (finger_on)
+    fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_PRESENT, FP_FINGER_STATUS_NONE);
+  else
+    fpi_device_report_finger_status_changes (dev, FP_FINGER_STATUS_NONE, FP_FINGER_STATUS_PRESENT);
+
+  if (capture)
+    {
+      gint8 tpl[TPL_SIZE];
+
+      make_template (self->background, self->prev, img, tpl);
+      self->present_frames = 0;
+      self->settled_frames = 0;
+      self->need_lift = TRUE;
+      handle_capture (dev, tpl);
+    }
+
+  memcpy (self->prev, img, EGIS0576_IMG_SIZE);
+  self->have_prev = TRUE;
   fpi_ssm_next_state_delayed (transfer->ssm, 50);
 }
 
@@ -484,79 +929,124 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
  */
 
 static void
+complete_action (FpDevice *dev, GError *error)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+
+  switch (fpi_device_get_current_action (dev))
+    {
+    case FPI_DEVICE_ACTION_ENROLL:
+      if (!error)
+        {
+          FpPrint *print = NULL;
+          GVariant *arr, *data;
+
+          fpi_device_get_enroll_data (dev, &print);
+          arr = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, self->enroll_tpls->data,
+                                           self->enroll_tpls->len, 1);
+          data = g_variant_new ("(uu@ay)", (guint32) PRINT_VERSION,
+                                (guint32) self->enroll_stage, arr);
+          fpi_print_set_type (print, FPI_PRINT_RAW);
+          fpi_print_set_device_stored (print, FALSE);
+          g_object_set (print, "fpi-data", data, NULL);
+          fpi_device_enroll_complete (dev, g_object_ref (print), NULL);
+        }
+      else
+        {
+          fpi_device_enroll_complete (dev, NULL, error);
+        }
+      g_clear_pointer (&self->enroll_tpls, g_byte_array_unref);
+      break;
+
+    case FPI_DEVICE_ACTION_VERIFY:
+      fpi_device_verify_complete (dev, error);
+      break;
+
+    case FPI_DEVICE_ACTION_IDENTIFY:
+      fpi_device_identify_complete (dev, error);
+      break;
+
+    default:
+      if (error)
+        fpi_device_action_error (dev, error);
+      break;
+    }
+}
+
+static void
 sm_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
-  FpImageDevice *img_dev = FP_IMAGE_DEVICE (dev);
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
 
   self->running = FALSE;
+  fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NONE);
 
-  if (error && !self->stop)
-    fpi_image_device_session_error (img_dev, error);
-  else if (error)
-    g_error_free (error);
+  if (!error && fpi_device_action_is_cancelled (dev))
+    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
 
-  if (self->stop)
-    fpi_image_device_deactivate_complete (img_dev, NULL);
+  complete_action (dev, error);
 }
 
-/*
- * Device activate
- */
 static void
-dev_activate (FpImageDevice *dev)
+start_capture_loop (FpDevice *dev)
 {
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
-  FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (dev), ssm_run_state, NUM_STATES);
+  FpiSsm *ssm = fpi_ssm_new (dev, ssm_run_state, NUM_STATES);
 
   self->stop = FALSE;
+  self->running = TRUE;
+  /* Take a fresh background reference for every action. */
+  self->has_background = FALSE;
+  self->have_prev = FALSE;
+  self->need_lift = FALSE;
+  self->present_frames = 0;
+  self->settled_frames = 0;
 
   fpi_ssm_start (ssm, sm_cb);
-
-  self->running = TRUE;
-
-  fpi_image_device_activate_complete (dev, NULL);
 }
 
-/*
- * Img open
- */
 static void
-dev_init (FpImageDevice *dev)
+dev_enroll (FpDevice *dev)
 {
-  GError *error = NULL;
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
 
-  g_usb_device_claim_interface (fpi_device_get_usb_device (FP_DEVICE (dev)), EGIS0576_INTF, 0, &error);
-
-  fpi_image_device_open_complete (dev, error);
+  self->enroll_stage = 0;
+  g_clear_pointer (&self->enroll_tpls, g_byte_array_unref);
+  self->enroll_tpls = g_byte_array_sized_new (EGIS0576_ENROLL_STAGES * TPL_SIZE);
+  start_capture_loop (dev);
 }
 
-/*
- * Img close
- */
 static void
-dev_deinit (FpImageDevice *dev)
+dev_verify_identify (FpDevice *dev)
 {
-  GError *error = NULL;
-
-  g_usb_device_release_interface (fpi_device_get_usb_device (FP_DEVICE (dev)), EGIS0576_INTF, 0,
-                                  &error);
-
-  fpi_image_device_close_complete (dev, error);
+  start_capture_loop (dev);
 }
 
-/*
- * Device deactivate
- */
 static void
-dev_deactivate (FpImageDevice *dev)
+dev_cancel (FpDevice *dev)
 {
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
 
   if (self->running)
     self->stop = TRUE;
-  else
-    fpi_image_device_deactivate_complete (dev, NULL);
+}
+
+static void
+dev_open (FpDevice *dev)
+{
+  GError *error = NULL;
+
+  g_usb_device_claim_interface (fpi_device_get_usb_device (dev), EGIS0576_INTF, 0, &error);
+  fpi_device_open_complete (dev, error);
+}
+
+static void
+dev_close (FpDevice *dev)
+{
+  GError *error = NULL;
+
+  g_usb_device_release_interface (fpi_device_get_usb_device (dev), EGIS0576_INTF, 0, &error);
+  fpi_device_close_complete (dev, error);
 }
 
 /*
@@ -579,26 +1069,36 @@ fpi_device_egis0576_init (FpDeviceEgis0576 *self)
 }
 
 static void
+fpi_device_egis0576_finalize (GObject *object)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (object);
+
+  g_clear_pointer (&self->enroll_tpls, g_byte_array_unref);
+  G_OBJECT_CLASS (fpi_device_egis0576_parent_class)->finalize (object);
+}
+
+static void
 fpi_device_egis0576_class_init (FpDeviceEgis0576Class *klass)
 {
   FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
-  FpImageDeviceClass *img_class = FP_IMAGE_DEVICE_CLASS (klass);
+
+  G_OBJECT_CLASS (klass)->finalize = fpi_device_egis0576_finalize;
 
   dev_class->id = "egis0576";
   dev_class->full_name = "Egis Technology Inc. (aka. LighTuning) 0576";
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
-  dev_class->nr_enroll_stages = 40;
-  dev_class->temp_hot_seconds = 0;
+  dev_class->nr_enroll_stages = EGIS0576_ENROLL_STAGES;
+  /* A passive capacitive area sensor that is only polled; no overheating. */
+  dev_class->temp_hot_seconds = -1;
 
-  img_class->img_open = dev_init;
-  img_class->img_close = dev_deinit;
-  img_class->activate = dev_activate;
-  img_class->deactivate = dev_deactivate;
+  dev_class->open = dev_open;
+  dev_class->close = dev_close;
+  dev_class->enroll = dev_enroll;
+  dev_class->verify = dev_verify_identify;
+  dev_class->identify = dev_verify_identify;
+  dev_class->cancel = dev_cancel;
 
-  img_class->img_width = EGIS0576_CANVAS_WIDTH;
-  img_class->img_height = EGIS0576_CANVAS_HEIGHT;
-
-  img_class->bz3_threshold = 10; /* security issue, can score more but not reliably */
+  fpi_device_class_auto_initialize_features (dev_class);
 }
