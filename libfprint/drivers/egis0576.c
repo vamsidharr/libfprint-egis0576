@@ -73,6 +73,7 @@ struct _FpDeviceEgis0576
 
   /* Action state */
   int           enroll_stage;
+  int           dup_streak;
   GByteArray   *enroll_tpls;    /* enroll_stage * TPL_SIZE int8 values */
   GError       *action_error;
 
@@ -529,6 +530,29 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
   switch (fpi_device_get_current_action (dev))
     {
     case FPI_DEVICE_ACTION_ENROLL:
+      /*
+       * Reject captures that nearly duplicate an existing template so the
+       * enrolled patches cover as much of the finger as possible. Accept
+       * anyway after a few duplicates in a row so enrollment can't get stuck.
+       */
+      if (self->enroll_stage > 0 && self->dup_streak < EGIS0576_MAX_DUP_STREAK)
+        {
+          g_autofree Matcher *m = matcher_new (tpl);
+          double best = -1;
+
+          for (int j = 0; j < self->enroll_stage && best < EGIS0576_DUP_THRESHOLD; j++)
+            best = MAX (best, matcher_score (m, (const gint8 *) self->enroll_tpls->data + j * TPL_SIZE));
+          fp_info ("Enroll capture: best score vs existing templates %.3f", best);
+          if (best >= EGIS0576_DUP_THRESHOLD)
+            {
+              self->dup_streak++;
+              fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
+                                          fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                                                    "Area already enrolled, move your finger"));
+              break;
+            }
+        }
+      self->dup_streak = 0;
       g_byte_array_append (self->enroll_tpls, (const guint8 *) tpl, TPL_SIZE);
       self->enroll_stage++;
       fp_dbg ("Enroll stage %d/%d", self->enroll_stage, EGIS0576_ENROLL_STAGES);
@@ -1011,6 +1035,7 @@ dev_enroll (FpDevice *dev)
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
 
   self->enroll_stage = 0;
+  self->dup_streak = 0;
   g_clear_pointer (&self->enroll_tpls, g_byte_array_unref);
   self->enroll_tpls = g_byte_array_sized_new (EGIS0576_ENROLL_STAGES * TPL_SIZE);
   start_capture_loop (dev);

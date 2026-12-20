@@ -64,6 +64,9 @@
 #define EGIS0576_NUM_ROT (2 * EGIS0576_MAX_ROT / EGIS0576_ROT_STEP + 1)
 #define EGIS0576_MIN_OVERLAP 0.5
 #define EGIS0576_MATCH_THRESHOLD 0.65
+/* During enrollment, a capture scoring this high against an existing template is redundant */
+#define EGIS0576_DUP_THRESHOLD 0.85
+#define EGIS0576_MAX_DUP_STREAK 3
 
 /*
  *
