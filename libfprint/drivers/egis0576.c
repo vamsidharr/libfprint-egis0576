@@ -483,9 +483,13 @@ print_templates (FpPrint *print, gsize *count, GVariant **holder)
   return tpls;
 }
 
-/* Best score of the probe against all templates of a print (early exit on match) */
+/*
+ * Best score of the probe against all templates of a print. With stop_early,
+ * returns as soon as one template reaches the match threshold: enough for
+ * verify, but not for identify, which has to compare true maxima across prints.
+ */
 static double
-match_print (Matcher *m, FpPrint *print)
+match_print (Matcher *m, FpPrint *print, gboolean stop_early)
 {
   g_autoptr(GVariant) holder = NULL;
   gsize n = 0;
@@ -501,8 +505,7 @@ match_print (Matcher *m, FpPrint *print)
     {
       double s = matcher_score (m, tpls + j * TPL_SIZE);
       best = MAX (best, s);
-      /* EGIS0576_FULL_SCORES (debug): compute the true maximum instead of stopping at a match */
-      if (best >= EGIS0576_MATCH_THRESHOLD && !g_getenv ("EGIS0576_FULL_SCORES"))
+      if (stop_early && best >= EGIS0576_MATCH_THRESHOLD)
         break;
     }
   return best;
@@ -516,6 +519,31 @@ match_print (Matcher *m, FpPrint *print)
  * Action handling
  * ========================
  */
+
+/*
+ * Debug aid: with EGIS0576_DUMP_DIR=<dir>, write a buffer to <dir>/<run>/<name>,
+ * where <run> is the time this process first dumped. A subdirectory per run
+ * keeps dumps from separate fprintd runs from overwriting each other.
+ */
+static void
+debug_dump (const char *name, const void *data, gsize len)
+{
+  static char *run_dir = NULL;
+  const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
+  g_autofree char *path = NULL;
+
+  if (!dump_dir)
+    return;
+  if (!run_dir)
+    {
+      run_dir = g_strdup_printf ("%s/%" G_GINT64_FORMAT, dump_dir,
+                                 g_get_real_time () / G_USEC_PER_SEC);
+      if (g_mkdir_with_parents (run_dir, 0700) != 0)
+        fp_warn ("Cannot create dump directory %s", run_dir);
+    }
+  path = g_build_filename (run_dir, name, NULL);
+  g_file_set_contents_full (path, data, len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+}
 
 static void
 finish_capture_loop (FpDeviceEgis0576 *self)
@@ -569,7 +597,8 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
         gint64 t0 = g_get_monotonic_time ();
 
         fpi_device_get_verify_data (dev, &print);
-        double s = match_print (m, print);
+        /* EGIS0576_FULL_SCORES (debug): log the true maximum instead of stopping at a match */
+        double s = match_print (m, print, !g_getenv ("EGIS0576_FULL_SCORES"));
         fp_info ("Verify score %.3f (threshold %.2f), %.0f ms", s, EGIS0576_MATCH_THRESHOLD,
                  (g_get_monotonic_time () - t0) / 1000.0);
         fpi_device_verify_report (dev, s >= EGIS0576_MATCH_THRESHOLD ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
@@ -584,16 +613,16 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
         FpPrint *match = NULL;
         double best = -1;
         g_autofree Matcher *m = matcher_new (tpl);
+        g_autoptr(GEnumClass) fingers = g_type_class_ref (FP_TYPE_FINGER);
 
         fpi_device_get_identify_data (dev, &prints);
         for (guint i = 0; i < prints->len; i++)
           {
             FpPrint *p = g_ptr_array_index (prints, i);
-            double s = match_print (m, p);
+            GEnumValue *finger = g_enum_get_value (fingers, fp_print_get_finger (p));
+            double s = match_print (m, p, FALSE);
             fp_info ("Identify score vs print %u (%s): %.3f", i,
-                     fp_print_get_finger (p) ? g_enum_get_value (g_type_class_ref (FP_TYPE_FINGER),
-                                                                 fp_print_get_finger (p))->value_nick : "?",
-                     s);
+                     fp_print_get_finger (p) && finger ? finger->value_nick : "?", s);
             if (s >= EGIS0576_MATCH_THRESHOLD && s > best)
               {
                 best = s;
@@ -620,17 +649,13 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
 
   gint variance = fpi_std_sq_dev (img, EGIS0576_IMG_SIZE);
 
-  /* Debug aid: EGIS0576_DUMP_DIR=<dir> writes every raw frame to <dir>. */
-  {
-    static int dump_n = 0;
-    const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
-    if (dump_dir)
-      {
-        g_autofree char *p = g_strdup_printf ("%s/f%04d_%s.raw", dump_dir, dump_n++,
-                                              self->has_background ? "img" : "bg");
-        g_file_set_contents_full (p, (const char *) img, EGIS0576_IMG_SIZE, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
-      }
-  }
+  if (g_getenv ("EGIS0576_DUMP_DIR"))
+    {
+      static int frame_n = 0;
+      g_autofree char *name = g_strdup_printf ("f%04d_%s.raw", frame_n++,
+                                               self->has_background ? "img" : "bg");
+      debug_dump (name, img, EGIS0576_IMG_SIZE);
+    }
 
   self->seq_type = SEQ_REPEAT;
 
@@ -699,16 +724,12 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
       gint8 tpl[TPL_SIZE];
 
       make_template (self->background, self->prev, img, tpl);
-      {
-        /* Debug aid: also save the template of every capture */
-        static int tpl_n = 0;
-        const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
-        if (dump_dir)
-          {
-            g_autofree char *tp = g_strdup_printf ("%s/t%04d.tpl", dump_dir, tpl_n++);
-            g_file_set_contents_full (tp, (const char *) tpl, TPL_SIZE, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
-          }
-      }
+      if (g_getenv ("EGIS0576_DUMP_DIR"))
+        {
+          static int tpl_n = 0;
+          g_autofree char *name = g_strdup_printf ("t%04d.tpl", tpl_n++);
+          debug_dump (name, tpl, TPL_SIZE);
+        }
       self->present_frames = 0;
       self->settled_frames = 0;
       self->need_lift = TRUE;
