@@ -699,6 +699,16 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
       gint8 tpl[TPL_SIZE];
 
       make_template (self->background, self->prev, img, tpl);
+      {
+        /* Debug aid: also save the template of every capture */
+        static int tpl_n = 0;
+        const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
+        if (dump_dir)
+          {
+            g_autofree char *tp = g_strdup_printf ("%s/t%04d.tpl", dump_dir, tpl_n++);
+            g_file_set_contents (tp, (const char *) tpl, TPL_SIZE, NULL);
+          }
+      }
       self->present_frames = 0;
       self->settled_frames = 0;
       self->need_lift = TRUE;

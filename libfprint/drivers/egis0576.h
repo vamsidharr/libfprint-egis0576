@@ -58,7 +58,7 @@
  * no finger ~0.22. Different enrolled fingers of the same person can
  * reach ~0.77 against each other.
  */
-#define EGIS0576_ENROLL_STAGES 40
+#define EGIS0576_ENROLL_STAGES 25
 #define EGIS0576_TPL_SCALE 32
 #define EGIS0576_FFT_SIZE 128
 #define EGIS0576_MAX_ROT 15
