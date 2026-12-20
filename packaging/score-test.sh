@@ -11,9 +11,10 @@
 #   CSV       results file, appended to (default: ./scores.csv)
 #
 # Each touch runs `fprintd-verify -f any`, which identifies against all of your
-# enrolled fingers, and records the driver's score against each one. For the
-# duration of a round, fprintd is replaced by a copy that logs those scores;
-# the normal service comes back on exit.
+# enrolled fingers, and records the driver's score against each one, read from
+# fprintd's journal. For the duration of a round, a temporary systemd drop-in
+# (under /run, so a reboot also clears it) turns on that logging; it is removed
+# on exit.
 #
 # Rows: label,touch,finger,score. A touch is accepted when its best score
 # reaches the threshold (THRESHOLD, default 0.72, the driver's value).
@@ -54,40 +55,42 @@ mode=${1:-}
 case "$mode" in
   summary) summary "${2:-scores.csv}"; exit 0 ;;
   genuine|impostor) ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 n=${2:?number of touches}
 csv=${3:-scores.csv}
-log=$(mktemp --tmpdir egis0576-scores.XXXXXX.log)
+dropin=/run/systemd/system/fprintd.service.d/egis0576-score-test.conf
+cursor=$(mktemp --tmpdir egis0576-scores.XXXXXX.cursor)
 
-echo "==> Authenticating sudo now, while the normal fprintd still runs"
+echo "==> Authenticating sudo now, while fprintd still runs normally"
 sudo -v
 
-fprintd_pid=
 cleanup() {
-  [ -n "$fprintd_pid" ] && sudo kill "$fprintd_pid" 2>/dev/null || true
-  wait 2>/dev/null || true
-  rm -f "$log"
-  echo "==> Debug fprintd stopped; the normal service starts again on next use."
+  rm -f "$cursor"
+  echo "==> Removing the score-logging drop-in and restarting fprintd"
+  if sudo rm -f "$dropin" && sudo systemctl daemon-reload && sudo systemctl restart fprintd.service; then
+    echo "    fprintd is back to normal."
+  else
+    echo "    Cleanup failed. Run: sudo rm -f $dropin && sudo systemctl daemon-reload && sudo systemctl restart fprintd" >&2
+  fi
 }
 trap cleanup EXIT
 
-echo "==> Starting fprintd with score logging"
-sudo systemctl stop fprintd.service
-sudo env G_MESSAGES_DEBUG=libfprint-egis0576 EGIS0576_FULL_SCORES=1 /usr/lib/fprintd --no-timeout </dev/null >"$log" 2>&1 &
-fprintd_pid=$!
-for _ in $(seq 50); do
-  busctl --system status net.reactivated.Fprint >/dev/null 2>&1 && break
-  sleep 0.2
-done
+echo "==> Restarting fprintd with score logging"
+sudo mkdir -p "${dropin%/*}"
+printf '[Service]\nEnvironment=G_MESSAGES_DEBUG=libfprint-egis0576 EGIS0576_FULL_SCORES=1\n' |
+  sudo tee "$dropin" >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl restart fprintd.service
+# Start reading the journal from here on.
+journalctl -u fprintd.service -n 1 -q --cursor-file="$cursor" >/dev/null
 
 echo "==> $n touches labelled '$mode'. Lift fully between touches."
 for i in $(seq 1 "$n"); do
   echo "--- touch $i of $n"
-  start=$(wc -l <"$log")
   result=$(timeout 30 fprintd-verify -f any "$USER" 2>&1 | grep -o 'verify-[a-z-]*' | tail -1 || true)
-  sleep 0.3
-  scores=$(tail -n +"$((start + 1))" "$log" |
+  sleep 0.5
+  scores=$(journalctl -u fprintd.service -o cat -q --cursor-file="$cursor" |
     sed -nE 's/.*Identify score vs print [0-9]+ \(([^)]*)\): ([-0-9.]+).*/\1 \2/p')
   if [ -z "$scores" ]; then
     echo "    ${result:-timeout}, no scores logged (touch not captured?)"
