@@ -69,15 +69,6 @@
 /* During enrollment, a capture scoring this high against an existing template is redundant */
 #define EGIS0576_DUP_THRESHOLD 0.85
 #define EGIS0576_MAX_DUP_STREAK 3
-/*
- * From this stage on, an enrollment capture must score at least this much
- * against the templates already enrolled, so one print can't collect patches
- * of different fingers. A new area of the same finger still overlaps earlier
- * ones, but less than a repeat, hence a lower bar than for matching.
- * Not yet measured: the enroll log line prints the score to tune it.
- */
-#define EGIS0576_ENROLL_CHECK_FROM 3
-#define EGIS0576_ENROLL_MIN_SCORE 0.5
 
 /*
  *

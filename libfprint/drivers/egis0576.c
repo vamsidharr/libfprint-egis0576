@@ -580,7 +580,17 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
   switch (fpi_device_get_current_action (dev))
     {
     case FPI_DEVICE_ACTION_ENROLL:
-      if (self->enroll_stage > 0)
+      /*
+       * Reject captures that nearly duplicate an existing template so the
+       * enrolled patches cover as much of the finger as possible. Accept
+       * anyway after a few duplicates in a row so enrollment can't get stuck.
+       *
+       * There is deliberately no check that a capture comes from the finger
+       * being enrolled: a new area of the same finger barely overlaps the
+       * patches so far and scores 0.18-0.5 against them, as low as other
+       * fingers do, so any such threshold rejects genuine captures.
+       */
+      if (self->enroll_stage > 0 && self->dup_streak < EGIS0576_MAX_DUP_STREAK)
         {
           g_autofree Matcher *m = matcher_new (tpl);
           double best = -1;
@@ -588,22 +598,7 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
           for (int j = 0; j < self->enroll_stage && best < EGIS0576_DUP_THRESHOLD; j++)
             best = MAX (best, matcher_score (m, (const gint8 *) self->enroll_tpls->data + j * TPL_SIZE));
           fp_info ("Enroll capture: best score vs existing templates %.3f", best);
-
-          /* Reject captures that don't look like the finger being enrolled. */
-          if (self->enroll_stage >= EGIS0576_ENROLL_CHECK_FROM && best < EGIS0576_ENROLL_MIN_SCORE)
-            {
-              fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
-                                          fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
-                                                                    "Doesn't match the finger being enrolled, try again"));
-              break;
-            }
-
-          /*
-           * Reject captures that nearly duplicate an existing template so the
-           * enrolled patches cover as much of the finger as possible. Accept
-           * anyway after a few duplicates in a row so enrollment can't get stuck.
-           */
-          if (best >= EGIS0576_DUP_THRESHOLD && self->dup_streak < EGIS0576_MAX_DUP_STREAK)
+          if (best >= EGIS0576_DUP_THRESHOLD)
             {
               self->dup_streak++;
               fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
