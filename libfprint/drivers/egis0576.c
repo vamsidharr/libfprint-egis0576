@@ -888,8 +888,13 @@ recv_cmd_resp (FpiSsm *ssm, FpDevice *dev, Egis0576Pkt last_pkt)
 
   transfer->ssm = ssm;
 
-  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, fpi_device_get_cancellable (dev),
-                           cmd_resp_cb, NULL);
+  /*
+   * No cancellable on purpose: aborting a transfer midway (e.g. during an image
+   * read) most likely left the sensor wedged off the USB bus when tried (the
+   * protocol is reverse engineered). Cancellation waits for the current
+   * transfer and is handled between transfers (see DEV_START and the poll loop).
+   */
+  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, NULL, cmd_resp_cb, NULL);
 }
 
 static void
@@ -904,8 +909,8 @@ send_cmd_req (FpiSsm *ssm, FpDevice *dev, Egis0576Pkt pkt)
   transfer->ssm = ssm;
   transfer->short_is_error = TRUE;
 
-  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, fpi_device_get_cancellable (dev),
-                           fpi_ssm_usb_transfer_cb, NULL);
+  /* No cancellable on purpose, see recv_cmd_resp () */
+  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, NULL, fpi_ssm_usb_transfer_cb, NULL);
 }
 
 static gboolean
