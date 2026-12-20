@@ -16,7 +16,8 @@
 # (under /run, so a reboot also clears it) turns on that logging; it is removed
 # on exit.
 #
-# Rows: label,touch,finger,score. A touch is accepted when its best score
+# Rows: label,touch,finger,score, where touch is <round start time>-<n> so
+# rounds appended to one file stay apart. A touch is accepted when its best score
 # reaches the threshold (THRESHOLD, default 0.72, the driver's value).
 set -euo pipefail
 
@@ -55,7 +56,7 @@ mode=${1:-}
 case "$mode" in
   summary) summary "${2:-scores.csv}"; exit 0 ;;
   genuine|impostor) ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 n=${2:?number of touches}
 csv=${3:-scores.csv}
@@ -85,6 +86,7 @@ sudo systemctl restart fprintd.service
 # Start reading the journal from here on.
 journalctl -u fprintd.service -n 1 -q --cursor-file="$cursor" >/dev/null
 
+round=$(date +%s)
 echo "==> $n touches labelled '$mode'. Lift fully between touches."
 for i in $(seq 1 "$n"); do
   echo "--- touch $i of $n"
@@ -97,7 +99,7 @@ for i in $(seq 1 "$n"); do
     continue
   fi
   while read -r finger score; do
-    echo "$mode,$i,$finger,$score" >>"$csv"
+    echo "$mode,$round-$i,$finger,$score" >>"$csv"
   done <<<"$scores"
   echo "    ${result:-?}: $(tr '\n' ' ' <<<"$scores")"
   sleep 1
