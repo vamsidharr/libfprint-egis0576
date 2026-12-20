@@ -628,7 +628,7 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
       {
         g_autofree char *p = g_strdup_printf ("%s/f%04d_%s.raw", dump_dir, dump_n++,
                                               self->has_background ? "img" : "bg");
-        g_file_set_contents (p, (const char *) img, EGIS0576_IMG_SIZE, NULL);
+        g_file_set_contents_full (p, (const char *) img, EGIS0576_IMG_SIZE, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
       }
   }
 
@@ -706,7 +706,7 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
         if (dump_dir)
           {
             g_autofree char *tp = g_strdup_printf ("%s/t%04d.tpl", dump_dir, tpl_n++);
-            g_file_set_contents (tp, (const char *) tpl, TPL_SIZE, NULL);
+            g_file_set_contents_full (tp, (const char *) tpl, TPL_SIZE, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
           }
       }
       self->present_frames = 0;
@@ -730,7 +730,6 @@ process_poll_transfer (FpDevice *dev, FpiUsbTransfer *transfer)
       GError *error
         = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID, "Device reported invalid poll.");
       fpi_ssm_mark_failed (transfer->ssm, error);
-      g_error_free (error);
       return;
     }
 
@@ -751,7 +750,6 @@ process_poll_transfer (FpDevice *dev, FpiUsbTransfer *transfer)
   GError *error
     = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "Device exceeded maximum poll count.");
   fpi_ssm_mark_failed (transfer->ssm, error);
-  g_error_free (error);
 }
 
 /* Verifies that received data is processable. */
@@ -766,7 +764,6 @@ process_image_transfer (FpDevice *dev, FpiUsbTransfer *transfer)
       GError *error = fpi_device_error_new_msg (
         FP_DEVICE_ERROR_DATA_INVALID, "Device image data size does not match expected size.");
       fpi_ssm_mark_failed (transfer->ssm, error);
-      g_error_free (error);
       return;
     }
 
@@ -781,7 +778,6 @@ process_image_transfer (FpDevice *dev, FpiUsbTransfer *transfer)
       GError *error
         = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID, "Device reported invalid data.");
       fpi_ssm_mark_failed (transfer->ssm, error);
-      g_error_free (error);
       return;
     }
 
@@ -1058,6 +1054,21 @@ dev_enroll (FpDevice *dev)
 static void
 dev_verify_identify (FpDevice *dev)
 {
+  if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY)
+    {
+      FpPrint *print = NULL;
+      g_autoptr(GVariant) holder = NULL;
+      gsize n = 0;
+
+      fpi_device_get_verify_data (dev, &print);
+      if (!print_templates (print, &n, &holder) || n == 0)
+        {
+          /* e.g. a print from an older template format: tell the user to re-enroll */
+          fpi_device_verify_complete (dev, fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                                                     "Print data is not usable, please re-enroll"));
+          return;
+        }
+    }
   start_capture_loop (dev);
 }
 
