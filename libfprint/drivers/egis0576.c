@@ -501,7 +501,8 @@ match_print (Matcher *m, FpPrint *print)
     {
       double s = matcher_score (m, tpls + j * TPL_SIZE);
       best = MAX (best, s);
-      if (best >= EGIS0576_MATCH_THRESHOLD)
+      /* EGIS0576_FULL_SCORES (debug): compute the true maximum instead of stopping at a match */
+      if (best >= EGIS0576_MATCH_THRESHOLD && !g_getenv ("EGIS0576_FULL_SCORES"))
         break;
     }
   return best;
@@ -589,7 +590,10 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
           {
             FpPrint *p = g_ptr_array_index (prints, i);
             double s = match_print (m, p);
-            fp_info ("Identify score vs print %u: %.3f", i, s);
+            fp_info ("Identify score vs print %u (%s): %.3f", i,
+                     fp_print_get_finger (p) ? g_enum_get_value (g_type_class_ref (FP_TYPE_FINGER),
+                                                                 fp_print_get_finger (p))->value_nick : "?",
+                     s);
             if (s >= EGIS0576_MATCH_THRESHOLD && s > best)
               {
                 best = s;

@@ -53,8 +53,10 @@
  * (value * TPL_SCALE). Scores are normalized cross-correlation in [-1, 1],
  * maximized over rotations of +-MAX_ROT degrees and all translations with at
  * least MIN_OVERLAP of the probe overlapping the template.
- * Measured: same finger 0.77-0.98, flipped/other ridge patterns <= 0.46,
- * no finger ~0.22.
+ * Measured on the developer's laptop (3 fingers enrolled): same finger
+ * 0.66-0.95 (25/27 >= 0.72), unenrolled fingers 0.36-0.66 (0/19 >= 0.72),
+ * no finger ~0.22. Different enrolled fingers of the same person can
+ * reach ~0.77 against each other.
  */
 #define EGIS0576_ENROLL_STAGES 40
 #define EGIS0576_TPL_SCALE 32
@@ -63,7 +65,7 @@
 #define EGIS0576_ROT_STEP 5
 #define EGIS0576_NUM_ROT (2 * EGIS0576_MAX_ROT / EGIS0576_ROT_STEP + 1)
 #define EGIS0576_MIN_OVERLAP 0.5
-#define EGIS0576_MATCH_THRESHOLD 0.65
+#define EGIS0576_MATCH_THRESHOLD 0.72
 /* During enrollment, a capture scoring this high against an existing template is redundant */
 #define EGIS0576_DUP_THRESHOLD 0.85
 #define EGIS0576_MAX_DUP_STREAK 3
