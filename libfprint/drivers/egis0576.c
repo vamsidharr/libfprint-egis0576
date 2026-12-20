@@ -31,6 +31,9 @@
 #include "egis0576.h"
 
 #include <math.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <glib/gstdio.h>
 #include "drivers_api.h"
 
 /* Sequence types */
@@ -524,22 +527,40 @@ match_print (Matcher *m, FpPrint *print, gboolean stop_early)
  * Debug aid: with EGIS0576_DUMP_DIR=<dir>, write a buffer to <dir>/<run>/<name>,
  * where <run> is the time this process first dumped. A subdirectory per run
  * keeps dumps from separate fprintd runs from overwriting each other.
+ * <dir> must belong to this process's user and be writable by no one else,
+ * since dumps are fingerprint images and the run name is predictable.
  */
 static void
 debug_dump (const char *name, const void *data, gsize len)
 {
   static char *run_dir = NULL;
+  static gboolean refused = FALSE;
   const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
   g_autofree char *path = NULL;
 
-  if (!dump_dir)
+  if (!dump_dir || refused)
     return;
   if (!run_dir)
     {
+      GStatBuf st;
+
+      if (g_stat (dump_dir, &st) != 0 || !S_ISDIR (st.st_mode) ||
+          st.st_uid != geteuid () || (st.st_mode & 022))
+        {
+          fp_warn ("Not dumping to %s: it must be a directory owned by uid %u "
+                   "and not writable by group or others", dump_dir, (guint) geteuid ());
+          refused = TRUE;
+          return;
+        }
       run_dir = g_strdup_printf ("%s/%" G_GINT64_FORMAT, dump_dir,
                                  g_get_real_time () / G_USEC_PER_SEC);
-      if (g_mkdir_with_parents (run_dir, 0700) != 0)
-        fp_warn ("Cannot create dump directory %s", run_dir);
+      if (g_mkdir (run_dir, 0700) != 0)
+        {
+          fp_warn ("Cannot create dump directory %s", run_dir);
+          g_clear_pointer (&run_dir, g_free);
+          refused = TRUE;
+          return;
+        }
     }
   path = g_build_filename (run_dir, name, NULL);
   g_file_set_contents_full (path, data, len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
@@ -559,12 +580,7 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
   switch (fpi_device_get_current_action (dev))
     {
     case FPI_DEVICE_ACTION_ENROLL:
-      /*
-       * Reject captures that nearly duplicate an existing template so the
-       * enrolled patches cover as much of the finger as possible. Accept
-       * anyway after a few duplicates in a row so enrollment can't get stuck.
-       */
-      if (self->enroll_stage > 0 && self->dup_streak < EGIS0576_MAX_DUP_STREAK)
+      if (self->enroll_stage > 0)
         {
           g_autofree Matcher *m = matcher_new (tpl);
           double best = -1;
@@ -572,7 +588,22 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
           for (int j = 0; j < self->enroll_stage && best < EGIS0576_DUP_THRESHOLD; j++)
             best = MAX (best, matcher_score (m, (const gint8 *) self->enroll_tpls->data + j * TPL_SIZE));
           fp_info ("Enroll capture: best score vs existing templates %.3f", best);
-          if (best >= EGIS0576_DUP_THRESHOLD)
+
+          /* Reject captures that don't look like the finger being enrolled. */
+          if (self->enroll_stage >= EGIS0576_ENROLL_CHECK_FROM && best < EGIS0576_ENROLL_MIN_SCORE)
+            {
+              fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
+                                          fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
+                                                                    "Doesn't match the finger being enrolled, try again"));
+              break;
+            }
+
+          /*
+           * Reject captures that nearly duplicate an existing template so the
+           * enrolled patches cover as much of the finger as possible. Accept
+           * anyway after a few duplicates in a row so enrollment can't get stuck.
+           */
+          if (best >= EGIS0576_DUP_THRESHOLD && self->dup_streak < EGIS0576_MAX_DUP_STREAK)
             {
               self->dup_streak++;
               fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
@@ -754,6 +785,13 @@ process_poll_transfer (FpDevice *dev, FpiUsbTransfer *transfer)
       return;
     }
 
+  /* The poll loop doesn't pass DEV_START, so check for cancellation here too. */
+  if (self->stop)
+    {
+      fpi_ssm_jump_to_state (transfer->ssm, DEV_START);
+      return;
+    }
+
   if ((transfer->buffer[6] & 0x01) == 0x01)
     {
       self->seq_type = SEQ_IMAGE;
@@ -850,7 +888,8 @@ recv_cmd_resp (FpiSsm *ssm, FpDevice *dev, Egis0576Pkt last_pkt)
 
   transfer->ssm = ssm;
 
-  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, NULL, cmd_resp_cb, NULL);
+  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, fpi_device_get_cancellable (dev),
+                           cmd_resp_cb, NULL);
 }
 
 static void
@@ -865,7 +904,8 @@ send_cmd_req (FpiSsm *ssm, FpDevice *dev, Egis0576Pkt pkt)
   transfer->ssm = ssm;
   transfer->short_is_error = TRUE;
 
-  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, NULL, fpi_ssm_usb_transfer_cb, NULL);
+  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, fpi_device_get_cancellable (dev),
+                           fpi_ssm_usb_transfer_cb, NULL);
 }
 
 static gboolean
