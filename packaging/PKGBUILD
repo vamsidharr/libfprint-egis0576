@@ -1,0 +1,24 @@
+# libfprint 1.94.100 + community egis0576 driver (EgisTec EH576, 1c7a:0576)
+# Source: https://github.com/vamsidharr/libfprint-egis0576 (based on MR !571: https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/571)
+pkgname=libfprint-egis0576
+pkgver=1.94.100
+pkgrel=7
+pkgdesc="Library for fingerprint readers (with EgisTec EH576 1c7a:0576 driver)"
+arch=(x86_64)
+url="https://github.com/vamsidharr/libfprint-egis0576"
+license=(LGPL-2.1-or-later)
+depends=(libgcc glib2 glibc libgudev libgusb openssl pixman)
+makedepends=(git meson gobject-introspection)
+provides=("libfprint=$pkgver" libfprint-2.so)
+conflicts=(libfprint)
+source=("libfprint::git+https://github.com/vamsidharr/libfprint-egis0576.git#branch=main")
+sha256sums=(SKIP)
+
+build() {
+  arch-meson libfprint build -Dgtk-examples=false -Ddoc=false -Dinstalled-tests=false
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+}

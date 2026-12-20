@@ -1,0 +1,5 @@
+# makepkg artifacts
+/libfprint/
+/src/
+/pkg/
+*.pkg.tar.zst
