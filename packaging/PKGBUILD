@@ -2,7 +2,7 @@
 # Source: https://github.com/vamsidharr/libfprint-egis0576 (based on MR !571: https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/571)
 pkgname=libfprint-egis0576
 pkgver=1.94.100
-pkgrel=11
+pkgrel=19
 pkgdesc="Library for fingerprint readers (with EgisTec EH576 1c7a:0576 driver)"
 arch=(x86_64)
 url="https://github.com/vamsidharr/libfprint-egis0576"
@@ -11,7 +11,7 @@ depends=(libgcc glib2 glibc libgudev libgusb openssl pixman)
 makedepends=(git meson gobject-introspection)
 provides=("libfprint=$pkgver" libfprint-2.so)
 conflicts=(libfprint)
-source=("libfprint::git+https://github.com/vamsidharr/libfprint-egis0576.git#commit=edeb0c0569258b7c758b29d92cbf200e709397cb")
+source=("libfprint::git+https://github.com/vamsidharr/libfprint-egis0576.git#commit=cf58f7aaa71b6265207f87a96a43f579bc4a4dcc")
 sha256sums=(SKIP)
 
 build() {
