@@ -31,9 +31,6 @@
 #include "egis0576.h"
 
 #include <math.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <glib/gstdio.h>
 #include "drivers_api.h"
 
 /* Sequence types */
@@ -530,49 +527,6 @@ match_print (Matcher *m, FpPrint *print, gboolean stop_early)
  * ========================
  */
 
-/*
- * Debug aid: with EGIS0576_DUMP_DIR=<dir>, write a buffer to <dir>/<run>/<name>,
- * where <run> is the time this process first dumped. A subdirectory per run
- * keeps dumps from separate fprintd runs from overwriting each other.
- * <dir> must belong to this process's user and be writable by no one else,
- * since dumps are fingerprint images and the run name is predictable.
- */
-static void
-debug_dump (const char *name, const void *data, gsize len)
-{
-  static char *run_dir = NULL;
-  static gboolean refused = FALSE;
-  const char *dump_dir = g_getenv ("EGIS0576_DUMP_DIR");
-  g_autofree char *path = NULL;
-
-  if (!dump_dir || refused)
-    return;
-  if (!run_dir)
-    {
-      GStatBuf st;
-
-      if (g_stat (dump_dir, &st) != 0 || !S_ISDIR (st.st_mode) ||
-          st.st_uid != geteuid () || (st.st_mode & 022))
-        {
-          fp_warn ("Not dumping to %s: it must be a directory owned by uid %u "
-                   "and not writable by group or others", dump_dir, (guint) geteuid ());
-          refused = TRUE;
-          return;
-        }
-      run_dir = g_strdup_printf ("%s/%" G_GINT64_FORMAT, dump_dir,
-                                 g_get_real_time () / G_USEC_PER_SEC);
-      if (g_mkdir (run_dir, 0700) != 0)
-        {
-          fp_warn ("Cannot create dump directory %s", run_dir);
-          g_clear_pointer (&run_dir, g_free);
-          refused = TRUE;
-          return;
-        }
-    }
-  path = g_build_filename (run_dir, name, NULL);
-  g_file_set_contents_full (path, data, len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
-}
-
 static void
 finish_capture_loop (FpDeviceEgis0576 *self)
 {
@@ -630,8 +584,7 @@ handle_capture (FpDevice *dev, const gint8 *tpl)
         gint64 t0 = g_get_monotonic_time ();
 
         fpi_device_get_verify_data (dev, &print);
-        /* EGIS0576_FULL_SCORES (debug): log the true maximum instead of stopping at a match */
-        double s = match_print (m, print, !g_getenv ("EGIS0576_FULL_SCORES"));
+        double s = match_print (m, print, TRUE);
         fp_info ("Verify score %.3f (threshold %.2f), %.0f ms", s, EGIS0576_MATCH_THRESHOLD,
                  (g_get_monotonic_time () - t0) / 1000.0);
         fpi_device_verify_report (dev, s >= EGIS0576_MATCH_THRESHOLD ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
@@ -681,14 +634,6 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
   guchar *img = transfer->buffer;
 
   gint variance = fpi_std_sq_dev (img, EGIS0576_IMG_SIZE);
-
-  if (g_getenv ("EGIS0576_DUMP_DIR"))
-    {
-      static int frame_n = 0;
-      g_autofree char *name = g_strdup_printf ("f%04d_%s.raw", frame_n++,
-                                               self->has_background ? "img" : "bg");
-      debug_dump (name, img, EGIS0576_IMG_SIZE);
-    }
 
   self->seq_type = SEQ_REPEAT;
 
@@ -757,12 +702,6 @@ process_finger (FpDevice *dev, FpiUsbTransfer *transfer)
       gint8 tpl[TPL_SIZE];
 
       make_template (self->background, self->prev, img, tpl);
-      if (g_getenv ("EGIS0576_DUMP_DIR"))
-        {
-          static int tpl_n = 0;
-          g_autofree char *name = g_strdup_printf ("t%04d.tpl", tpl_n++);
-          debug_dump (name, tpl, TPL_SIZE);
-        }
       self->present_frames = 0;
       self->settled_frames = 0;
       self->need_lift = TRUE;

@@ -79,7 +79,7 @@ trap cleanup EXIT
 
 echo "==> Restarting fprintd with score logging"
 sudo mkdir -p "${dropin%/*}"
-printf '[Service]\nEnvironment=G_MESSAGES_DEBUG=libfprint-egis0576 EGIS0576_FULL_SCORES=1\n' |
+printf '[Service]\nEnvironment=G_MESSAGES_DEBUG=libfprint-egis0576\n' |
   sudo tee "$dropin" >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl restart fprintd.service
