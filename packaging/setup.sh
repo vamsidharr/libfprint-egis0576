@@ -30,5 +30,30 @@ echo
 echo "==> Verify: touch the sensor"
 fprintd-verify "$USER"
 
+relogin=""
+if gnome-shell --version 2>/dev/null | grep -q '^GNOME Shell 51\.'; then
+  ext=fprint-unlock-fix@local
+  echo
+  echo "==> GNOME Shell 51: installing $ext (fixes the first-unlock fingerprint loop;"
+  echo "    see gnome51-unlock-fix/README.md)"
+  dest="$HOME/.local/share/gnome-shell/extensions/$ext"
+  mkdir -p "$dest"
+  cp gnome51-unlock-fix/metadata.json gnome51-unlock-fix/extension.js "$dest/"
+  enabled=$(gsettings get org.gnome.shell enabled-extensions)
+  if [[ $enabled != *"'$ext'"* ]]; then
+    if [[ $enabled == "@as []" || $enabled == "[]" ]]; then
+      gsettings set org.gnome.shell enabled-extensions "['$ext']"
+    else
+      gsettings set org.gnome.shell enabled-extensions "${enabled%]}, '$ext']"
+    fi
+  fi
+  relogin=1
+fi
+
 echo
-echo "Done. Lock the screen (Super+L) or log out to try fingerprint unlock/login."
+if [ -n "$relogin" ]; then
+  echo "Done. Log out and back in (to load the extension), then lock the screen (Super+L)"
+  echo "to try fingerprint unlock."
+else
+  echo "Done. Lock the screen (Super+L) or log out to try fingerprint unlock/login."
+fi

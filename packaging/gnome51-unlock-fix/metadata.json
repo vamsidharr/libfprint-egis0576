@@ -1,0 +1,8 @@
+{
+  "uuid": "fprint-unlock-fix@local",
+  "name": "Fingerprint unlock loop fix",
+  "description": "Pre-initializes the lock screen's fingerprint reader state at login, and throttles runaway unlock-prompt restarts, to avoid a GNOME Shell 51 loop that exhausts GDM and logs the session out.",
+  "shell-version": ["51"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 1
+}
