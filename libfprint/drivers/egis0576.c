@@ -83,6 +83,13 @@ struct _FpDeviceEgis0576
   seq_types     seq_type;
   int           seq_pkt_index;
   Egis0576Pkt   last_sent_pkt;
+
+  /* The sensor may be out of step with us (aborted transfer, failed action, fresh open) */
+  gboolean      usb_dirty;
+  /* Resync state (see USB recovery) */
+  int           rec_reads;
+  gboolean      rec_retried;
+  gsize         rec_drained;
 };
 
 G_DECLARE_FINAL_TYPE (FpDeviceEgis0576, fpi_device_egis0576, FPI, DEVICE_EGIS0576, FpDevice);
@@ -883,13 +890,9 @@ recv_cmd_resp (FpiSsm *ssm, FpDevice *dev, Egis0576Pkt last_pkt)
 
   transfer->ssm = ssm;
 
-  /*
-   * No cancellable on purpose: aborting a transfer midway (e.g. during an image
-   * read) most likely left the sensor wedged off the USB bus when tried (the
-   * protocol is reverse engineered). Cancellation waits for the current
-   * transfer and is handled between transfers (see DEV_START and the poll loop).
-   */
-  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, NULL, cmd_resp_cb, NULL);
+  /* Aborting a transfer can leave the sensor out of step: see USB recovery below */
+  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, fpi_device_get_cancellable (dev),
+                           cmd_resp_cb, NULL);
 }
 
 static void
@@ -904,8 +907,9 @@ send_cmd_req (FpiSsm *ssm, FpDevice *dev, Egis0576Pkt pkt)
   transfer->ssm = ssm;
   transfer->short_is_error = TRUE;
 
-  /* No cancellable on purpose, see recv_cmd_resp () */
-  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, NULL, fpi_ssm_usb_transfer_cb, NULL);
+  /* Aborting a transfer can leave the sensor out of step: see USB recovery below */
+  fpi_usb_transfer_submit (transfer, EGIS0576_TIMEOUT, fpi_device_get_cancellable (dev),
+                           fpi_ssm_usb_transfer_cb, NULL);
 }
 
 static gboolean
@@ -1019,6 +1023,215 @@ ssm_run_state (FpiSsm *ssm, FpDevice *dev)
 
 /*
  * ========================
+ * USB recovery
+ * ========================
+ *
+ * Cancelling an action aborts the USB transfer in flight. If that was an image
+ * read, the rest of the image stays queued in the sensor and every later reply
+ * would be out of step; with an earlier driver version this left the sensor
+ * not capturing and, soon after, off the bus until power cycled. So whenever
+ * an action fails or is cancelled (and after open, when the state left by a
+ * previous process is unknown), the next action first resyncs: discard stale
+ * data, check that the sensor answers a register read, and discard once more.
+ * If it doesn't answer, that action fails and the next one tries again.
+ *
+ * Closing resyncs too when needed: once closed, the sensor is autosuspended
+ * (libfprint's hwdb enables it) and a sensor suspended with an unread reply
+ * queued failed to resume and dropped off the bus until power cycled.
+ *
+ * This runs as an SSM with async transfers, like the capture loop. Not
+ * gusb's "sync" transfers: those spin a nested main loop, and a client going
+ * away meanwhile made fprintd re-enter the device and deadlock (device left
+ * claimed, SIGTERM ignored). No USB reset either: when tried, it left fprintd
+ * the same way.
+ */
+
+enum rec_states {
+  REC_DRAIN,
+  REC_PROBE_SEND,
+  REC_PROBE_RECV,
+  REC_FINAL_DRAIN,
+  REC_NUM_STATES
+};
+
+#define REC_DRAIN_TIMEOUT 100
+#define REC_DRAIN_MAX_READS 8
+#define REC_PROBE_TIMEOUT 1000
+#define REC_BUF_SIZE 4096   /* holds a whole stale image; less would be an overflow error */
+
+static void start_capture_ssm (FpDevice *dev);
+static void finish_close (FpDevice *dev);
+
+/* Cancelled before start (GIO) or in flight (gusb) */
+static gboolean
+is_cancel_error (const GError *error)
+{
+  return g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+         g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_CANCELLED);
+}
+
+static void
+rec_drain_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+
+  if (error)
+    {
+      /* A timeout means nothing is left; a cancel ends the resync */
+      if (is_cancel_error (error))
+        {
+          fpi_ssm_mark_failed (transfer->ssm, error);
+          return;
+        }
+      g_error_free (error);
+      fpi_ssm_next_state (transfer->ssm);
+      return;
+    }
+
+  self->rec_drained += transfer->actual_length;
+  if (++self->rec_reads >= REC_DRAIN_MAX_READS)
+    fpi_ssm_next_state (transfer->ssm);
+  else
+    fpi_ssm_jump_to_state (transfer->ssm, fpi_ssm_get_cur_state (transfer->ssm));
+}
+
+/* The probe is a register read: its reply is 7 bytes echoing "SIGE" */
+static void
+rec_probe_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+  gsize n = transfer->actual_length;
+
+  if (error)
+    {
+      fpi_ssm_mark_failed (transfer->ssm, error);
+      return;
+    }
+  if (n >= 7 && memcmp (transfer->buffer, "SIGE", 4) == 0)
+    {
+      self->rec_reads = 0;
+      fpi_ssm_next_state (transfer->ssm);
+      return;
+    }
+  /* Most likely stale data, e.g. the rest of an image: drain and probe once more */
+  if (!self->rec_retried)
+    {
+      self->rec_retried = TRUE;
+      self->rec_reads = 0;
+      self->rec_drained += n;   /* the stale data the probe read counts as discarded */
+      fpi_ssm_jump_to_state (transfer->ssm, REC_DRAIN);
+      return;
+    }
+
+  g_autoptr(GString) head = g_string_new (NULL);
+  for (gsize i = 0; i < MIN (n, 4); i++)
+    g_string_append_printf (head, " %02x", transfer->buffer[i]);
+  fpi_ssm_mark_failed (transfer->ssm,
+                       g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                    "unexpected reply (%zu bytes:%s)", n, head->str));
+}
+
+static void
+rec_run_state (FpiSsm *ssm, FpDevice *dev)
+{
+  FpiUsbTransfer *transfer;
+  /*
+   * Before close, don't let a cancel cut the resync short: closing with a reply
+   * still queued is what we are avoiding. The transfer timeouts bound it.
+   */
+  GCancellable *cancellable = fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_CLOSE ?
+                              NULL : fpi_device_get_cancellable (dev);
+
+  switch (fpi_ssm_get_cur_state (ssm))
+    {
+    case REC_DRAIN:
+    case REC_FINAL_DRAIN:
+      /* One read per entry; rec_drain_cb re-enters for the next (rec_reads counts) */
+      transfer = fpi_usb_transfer_new (dev);
+      fpi_usb_transfer_fill_bulk (transfer, EGIS0576_EPIN, REC_BUF_SIZE);
+      transfer->ssm = ssm;
+      fpi_usb_transfer_submit (transfer, REC_DRAIN_TIMEOUT, cancellable, rec_drain_cb, NULL);
+      break;
+
+    case REC_PROBE_SEND:
+      transfer = fpi_usb_transfer_new (dev);
+      fpi_usb_transfer_fill_bulk_full (transfer, EGIS0576_EPOUT, EGIS0576_POLL_PACKET.cmd,
+                                       EGIS0576_POLL_PACKET.len, NULL);
+      transfer->ssm = ssm;
+      transfer->short_is_error = TRUE;
+      fpi_usb_transfer_submit (transfer, REC_PROBE_TIMEOUT, cancellable,
+                               fpi_ssm_usb_transfer_cb, NULL);
+      break;
+
+    case REC_PROBE_RECV:
+      transfer = fpi_usb_transfer_new (dev);
+      fpi_usb_transfer_fill_bulk (transfer, EGIS0576_EPIN, REC_BUF_SIZE);
+      transfer->ssm = ssm;
+      fpi_usb_transfer_submit (transfer, REC_PROBE_TIMEOUT, cancellable, rec_probe_cb, NULL);
+      break;
+
+    default:
+      g_assert_not_reached ();
+    }
+}
+
+static void complete_action (FpDevice *dev, GError *error);
+
+static void
+rec_done_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+
+  /* Resync before close: close regardless, it's the best we can do */
+  if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_CLOSE)
+    {
+      if (error)
+        {
+          fp_warn ("Could not resync sensor before close (%s)", error->message);
+          g_error_free (error);
+        }
+      else
+        {
+          if (self->rec_drained)
+            fp_warn ("Resynchronized sensor before close: discarded %zu stale bytes",
+                     self->rec_drained);
+          self->usb_dirty = FALSE;
+        }
+      finish_close (dev);
+      return;
+    }
+
+  if (!error)
+    {
+      if (self->rec_drained)
+        fp_warn ("Resynchronized sensor: discarded %zu stale bytes", self->rec_drained);
+      self->usb_dirty = FALSE;
+      start_capture_ssm (dev);
+      return;
+    }
+
+  /* The sensor stays marked dirty: the next action resyncs again */
+  self->running = FALSE;
+  if (is_cancel_error (error))
+    {
+      complete_action (dev, error);
+      return;
+    }
+
+  fp_warn ("Sensor did not answer after resync (%s)", error->message);
+  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
+    complete_action (dev, fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED,
+                                                    "Fingerprint sensor disappeared"));
+  else
+    complete_action (dev, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                    "Fingerprint sensor not responding (%s); if this "
+                                                    "persists, power off the computer fully",
+                                                    error->message));
+  g_error_free (error);
+}
+
+/*
+ * ========================
  * SETUP
  * ========================
  */
@@ -1076,6 +1289,10 @@ sm_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
   self->running = FALSE;
   fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NONE);
 
+  /* Covers aborted transfers (they fail the SSM with G_IO_ERROR_CANCELLED) */
+  if (error)
+    self->usb_dirty = TRUE;
+
   if (!error && fpi_device_action_is_cancelled (dev))
     error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
 
@@ -1083,12 +1300,11 @@ sm_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
 }
 
 static void
-start_capture_loop (FpDevice *dev)
+start_capture_ssm (FpDevice *dev)
 {
   FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
   FpiSsm *ssm = fpi_ssm_new (dev, ssm_run_state, NUM_STATES);
 
-  self->stop = FALSE;
   self->running = TRUE;
   /* Take a fresh background reference for every action. */
   self->has_background = FALSE;
@@ -1098,6 +1314,36 @@ start_capture_loop (FpDevice *dev)
   self->settled_frames = 0;
 
   fpi_ssm_start (ssm, sm_cb);
+}
+
+/* Resync the sensor; rec_done_cb continues the current action (or close) */
+static void
+start_resync (FpDevice *dev)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+  FpiSsm *ssm = fpi_ssm_new (dev, rec_run_state, REC_NUM_STATES);
+
+  self->rec_reads = 0;
+  self->rec_retried = FALSE;
+  self->rec_drained = 0;
+  fpi_ssm_start (ssm, rec_done_cb);
+}
+
+/* Start an action's capture loop, resyncing the sensor first if needed */
+static void
+start_capture_loop (FpDevice *dev)
+{
+  FpDeviceEgis0576 *self = FPI_DEVICE_EGIS0576 (dev);
+
+  self->stop = FALSE;
+  if (!self->usb_dirty)
+    {
+      start_capture_ssm (dev);
+      return;
+    }
+
+  self->running = TRUE;
+  start_resync (dev);
 }
 
 static void
@@ -1148,16 +1394,28 @@ dev_open (FpDevice *dev)
   GError *error = NULL;
 
   g_usb_device_claim_interface (fpi_device_get_usb_device (dev), EGIS0576_INTF, 0, &error);
+  /* State left by a previous process is unknown: resync before the first action */
+  FPI_DEVICE_EGIS0576 (dev)->usb_dirty = TRUE;
   fpi_device_open_complete (dev, error);
 }
 
 static void
-dev_close (FpDevice *dev)
+finish_close (FpDevice *dev)
 {
   GError *error = NULL;
 
   g_usb_device_release_interface (fpi_device_get_usb_device (dev), EGIS0576_INTF, 0, &error);
   fpi_device_close_complete (dev, error);
+}
+
+static void
+dev_close (FpDevice *dev)
+{
+  /* Don't leave stale data queued in a sensor that is about to be suspended */
+  if (FPI_DEVICE_EGIS0576 (dev)->usb_dirty)
+    start_resync (dev);
+  else
+    finish_close (dev);
 }
 
 /*
