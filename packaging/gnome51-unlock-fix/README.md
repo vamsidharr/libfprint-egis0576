@@ -54,6 +54,59 @@ Then log out and back in (GNOME finds new extensions at login), and run:
 gnome-extensions enable fprint-unlock-fix@local
 ```
 
+## Guard: password-only unlock when the fix isn't loaded
+
+GNOME turns **all** extensions off, without telling you, when the shell
+crashes soon after login (`org.gnome.Shell-disable-extensions.service` sets
+`org.gnome.shell disable-user-extensions true`). The fix is then gone and the
+next unlock loops again.
+
+`fprint-unlock-guard` (a user systemd service, installed by `setup.sh`)
+watches for that. Whenever the extension is not active it sets
+`org.gnome.login-screen enable-fingerprint-authentication` to `false` for
+your user, so the lock screen asks for the password instead of looping, and
+shows a notification. When the extension is active again it turns
+fingerprint back on, but only if the guard was what turned it off. It does
+not touch sudo, the login screen or PAM.
+
+The guard records that it turned fingerprint off in
+`~/.local/state/fprint-unlock-guard/disabled-by-guard`. To keep fingerprint
+off after the guard disabled it, delete that file. If you turn fingerprint
+back on by hand while the fix is still not loaded, the guard turns it off
+again.
+
+After an upgrade past GNOME Shell 51 the extension no longer loads, so the
+guard keeps lock-screen fingerprint off and says so in its notification. It
+cannot tell whether the new version still has the bug. Once you have checked
+(see the note at the end), either add the version to `shell-version` or
+remove the guard.
+
+To get fingerprint unlock back after such a crash:
+
+```sh
+gsettings set org.gnome.shell disable-user-extensions false
+```
+
+To install the guard by hand:
+
+```sh
+install -Dm755 fprint-unlock-guard ~/.local/bin/fprint-unlock-guard
+install -Dm644 fprint-unlock-guard.service ~/.config/systemd/user/fprint-unlock-guard.service
+systemctl --user daemon-reload
+systemctl --user enable --now fprint-unlock-guard.service
+```
+
+To remove the guard:
+
+```sh
+systemctl --user disable --now fprint-unlock-guard.service
+rm ~/.local/bin/fprint-unlock-guard ~/.config/systemd/user/fprint-unlock-guard.service
+systemctl --user daemon-reload
+# only if the guard had turned fingerprint off (the marker file exists):
+gsettings set org.gnome.login-screen enable-fingerprint-authentication true
+rm -rf ~/.local/state/fprint-unlock-guard
+```
+
 `metadata.json` declares GNOME Shell 51 only. After an upgrade the extension
 stops loading. Check whether the bug is still present before adding the new
 version to `shell-version`.

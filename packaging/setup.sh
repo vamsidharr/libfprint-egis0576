@@ -20,17 +20,8 @@ sudo udevadm trigger --subsystem-match=usb
 echo "==> Detected readers:"
 fprintd-list "$USER"
 
-echo
-echo "==> Enrolling right index finger."
-echo "    This driver needs 25 distinct areas (~50 touches; repeats are rejected)."
-echo "    Lift fully and move to a new part of the fingertip each time."
-fprintd-enroll -f right-index-finger "$USER"
-
-echo
-echo "==> Verify: touch the sensor"
-fprintd-verify "$USER"
-
 relogin=""
+# Before enrolling, so the lock screen is never left with fingerprint on and no fix.
 if gnome-shell --version 2>/dev/null | grep -q '^GNOME Shell 51\.'; then
   ext=fprint-unlock-fix@local
   echo
@@ -47,8 +38,25 @@ if gnome-shell --version 2>/dev/null | grep -q '^GNOME Shell 51\.'; then
       gsettings set org.gnome.shell enabled-extensions "${enabled%]}, '$ext']"
     fi
   fi
+  # Guard: lock-screen fingerprint goes off whenever the extension isn't loaded.
+  install -Dm755 gnome51-unlock-fix/fprint-unlock-guard "$HOME/.local/bin/fprint-unlock-guard"
+  install -Dm644 gnome51-unlock-fix/fprint-unlock-guard.service \
+    "$HOME/.config/systemd/user/fprint-unlock-guard.service"
+  systemctl --user daemon-reload
+  systemctl --user enable fprint-unlock-guard.service
+  systemctl --user restart fprint-unlock-guard.service
   relogin=1
 fi
+
+echo
+echo "==> Enrolling right index finger."
+echo "    This driver needs 25 distinct areas (~50 touches; repeats are rejected)."
+echo "    Lift fully and move to a new part of the fingertip each time."
+fprintd-enroll -f right-index-finger "$USER"
+
+echo
+echo "==> Verify: touch the sensor"
+fprintd-verify "$USER"
 
 echo
 if [ -n "$relogin" ]; then

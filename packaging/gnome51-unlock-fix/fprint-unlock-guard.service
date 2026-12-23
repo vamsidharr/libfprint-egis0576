@@ -1,0 +1,12 @@
+[Unit]
+Description=Turn off lock-screen fingerprint while the GNOME 51 unlock fix is not loaded
+PartOf=gnome-session.target
+
+[Service]
+ExecStart=%h/.local/bin/fprint-unlock-guard
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=gnome-session.target

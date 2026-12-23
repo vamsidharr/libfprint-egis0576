@@ -1,0 +1,129 @@
+#!/bin/bash
+# Keeps lock-screen fingerprint off while fprint-unlock-fix@local is not loaded.
+#
+# GNOME turns every extension off after a shell crash that happens soon after
+# login (org.gnome.Shell-disable-extensions.service). Without the fix, the next
+# unlock loops, ends the session and trips faillock. With fingerprint off, the
+# lock screen just asks for the password.
+#
+# Fingerprint is turned back on only if this script turned it off (marker
+# file), so a manual "off" is left alone. Delete the marker to keep it off.
+# Only the user's own lock-screen setting is touched: not sudo, not the login
+# screen, not PAM.
+set -u
+export LC_ALL=C
+
+EXT=fprint-unlock-fix@local
+SCHEMA=org.gnome.login-screen
+KEY=enable-fingerprint-authentication
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/fprint-unlock-guard"
+MARK="$STATE_DIR/disabled-by-guard"
+SETTLE=2          # seconds of quiet before acting on a change
+LOAD_WAIT=30      # seconds to let the shell load the extension at login
+RECHECK=300       # periodic re-check, in case a change was missed
+RETRY=10          # re-check sooner while the shell can't be queried
+
+reason=""         # why the fix is not active (for the log and notification)
+
+notify() {
+    notify-send -a 'Fingerprint unlock' -i fingerprint-detection-symbolic "$1" "$2" 2>/dev/null || true
+}
+
+# Prints: active | off (definitely not loaded; sets $reason) | loading | unknown
+fix_status() {
+    local v info state
+    v=$(gsettings get org.gnome.shell disable-user-extensions 2>/dev/null) || { echo unknown; return; }
+    if [ "$v" = true ]; then
+        echo off:all-disabled; return
+    fi
+    v=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null) || { echo unknown; return; }
+    if [[ $v != *"'$EXT'"* ]]; then
+        echo off:not-enabled; return
+    fi
+    # disabled-extensions takes precedence over enabled-extensions.
+    v=$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null) || { echo unknown; return; }
+    if [[ $v == *"'$EXT'"* ]]; then
+        echo off:not-enabled; return
+    fi
+    # Ask the shell itself (not the org.gnome.Shell.Extensions helper, which
+    # starts on demand and would make this script wake itself up).
+    info=$(gdbus call --session --timeout 5 --dest org.gnome.Shell \
+        --object-path /org/gnome/Shell \
+        --method org.gnome.Shell.Extensions.GetExtensionInfo "$EXT" 2>/dev/null) || { echo unknown; return; }
+    state=$(grep -o "'state': <[0-9]*" <<<"$info" | grep -o '[0-9]*$')
+    case $state in
+        1) echo active ;;
+        '') # While loading, the shell knows the extension but has no state yet.
+            if [[ $info == *"'uuid'"* ]]; then echo loading:none; else echo off:not-installed; fi ;;
+        3|6|7|8) echo "loading:$state" ;;   # ERROR (also set briefly during load),
+                                            # INITIALIZED, DEACTIVATING, ACTIVATING
+        4) echo off:unsupported-shell ;;    # OUT_OF_DATE
+        *) echo "off:state-$state" ;;       # INACTIVE, DOWNLOADING, unparsable
+    esac
+}
+
+turn_off() {
+    [ "$(gsettings get "$SCHEMA" "$KEY" 2>/dev/null)" = true ] || return 0
+    gsettings set "$SCHEMA" "$KEY" false || { echo "could not turn fingerprint off"; return 1; }
+    mkdir -p "$STATE_DIR" && : > "$MARK" || echo "could not write $MARK; fingerprint will stay off"
+    echo "fix not active ($1): lock-screen fingerprint turned off"
+    if [ "$1" = all-disabled ]; then
+        notify 'Fingerprint unlock is off' \
+            'GNOME has disabled all extensions (it does this after a crash), so the unlock fix is not loaded. Unlock with your password. Re-enable extensions to restore it.'
+    elif [ "$1" = unsupported-shell ]; then
+        notify 'Fingerprint unlock is off' \
+            'The unlock fix does not support this GNOME Shell version, so it is not loaded. Unlock with your password. See the gnome51-unlock-fix README.'
+    else
+        notify 'Fingerprint unlock is off' \
+            "The unlock fix extension is not loaded ($1). Unlock with your password."
+    fi
+}
+
+turn_back_on() {
+    [ -e "$MARK" ] || return 0
+    gsettings set "$SCHEMA" "$KEY" true && rm -f "$MARK" || return 1
+    echo "$1: lock-screen fingerprint turned back on"
+    notify 'Fingerprint unlock is back on' "$2"
+}
+
+# Returns 0 if the state is settled, 1 if it should be re-checked soon.
+apply() {
+    local s
+    s=$(fix_status)
+    case $s in
+        active)    turn_back_on 'fix active' 'The unlock fix is loaded again.' ;;
+        off:*)     turn_off "${s#off:}" ;;
+        loading:*) # Not active outside the login grace period counts as off.
+                   if [ "${1:-}" = grace ]; then return 1; fi
+                   turn_off "state-${s#loading:}" ;;
+        unknown)   echo "could not query the shell; leaving the setting alone"; return 1 ;;
+    esac
+}
+
+# At login: act at once if the fix is definitely off; only wait while the
+# shell is still loading the extension or not answering yet.
+for ((i = 0; i < LOAD_WAIT; i += 2)); do
+    apply grace && break
+    sleep 2
+done
+if apply; then wait_s=$RECHECK; else wait_s=$RETRY; fi
+
+# Re-check on changes to extension settings, the fingerprint setting, or this
+# extension's state, and periodically as a backstop.
+while :; do
+    read -r -t "$wait_s" _
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        while read -r -t "$SETTLE" _; do :; done
+    elif [ $rc -le 128 ]; then
+        break                       # monitors ended
+    fi
+    if apply; then wait_s=$RECHECK; else wait_s=$RETRY; fi
+done < <(
+    gsettings monitor org.gnome.shell &
+    gsettings monitor "$SCHEMA" "$KEY" &
+    gdbus monitor --session --dest org.gnome.Shell --object-path /org/gnome/Shell |
+        grep --line-buffered "ExtensionStateChanged.*$EXT" &
+    wait
+)
+exit 1   # let systemd restart us
